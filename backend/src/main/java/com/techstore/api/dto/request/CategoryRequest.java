@@ -1,0 +1,24 @@
+package com.techstore.api.dto.request;
+
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
+
+public record CategoryRequest(
+    @NotBlank(message = "Category name is required")
+    @Size(max = 100)
+    String name,
+
+    @Size(max = 120)
+    String slug,
+
+    @Size(max = 500)
+    String description,
+
+    @Size(max = 500)
+    String imageUrl,
+
+    @Size(max = 60)
+    String iconName,
+
+    Boolean active
+) {}

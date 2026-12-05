@@ -1,0 +1,22 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:techstore_local;MODE=MySQL;DB_CLOSE_DELAY=-1
+    username: sa
+    password:
+    driver-class-name: org.h2.Driver
+
+  jpa:
+    hibernate:
+      ddl-auto: create-drop
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.H2Dialect
+
+app:
+  jwt:
+    secret: ${JWT_SECRET:5465636853746F72654C6F63616C4465764A77745365637265744B65793230323656657279536563757265}
+    expiration-ms: 86400000
+  cors:
+    allowed-origins: http://localhost:5173,http://127.0.0.1:5173
+  seed:
+    enabled: true
