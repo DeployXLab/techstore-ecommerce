@@ -19,6 +19,7 @@ jobs:
     name: Maven Build, Code Quality Gate & SAST
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       security-events: write
     steps:
@@ -47,6 +48,8 @@ jobs:
 
       - name: Perform CodeQL Security Analysis
         uses: github/codeql-action/analyze@v3
+        with:
+          upload: false
 
       - name: Build & Lint Frontend
         working-directory: ./frontend
