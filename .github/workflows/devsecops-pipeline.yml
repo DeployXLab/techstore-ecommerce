@@ -2,9 +2,9 @@ name: TechStore DevSecOps CI/CD Pipeline
 
 on:
   push:
-    branches: [main]
+    branches: [main, development]
   pull_request:
-    branches: [main]
+    branches: [main, development]
 
 env:
   AWS_REGION: ap-southeast-2
@@ -64,7 +64,7 @@ jobs:
   containerize-and-scan:
     name: Docker Build, Trivy Scan & Push to ECR
     needs: build-and-sast
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development') && github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
