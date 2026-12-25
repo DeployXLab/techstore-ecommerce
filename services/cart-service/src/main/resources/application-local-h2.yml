@@ -1,0 +1,22 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:techstore_carts_local;MODE=MySQL;DB_CLOSE_DELAY=-1
+    username: sa
+    password:
+    driver-class-name: org.h2.Driver
+  jpa:
+    hibernate:
+      ddl-auto: create-drop
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.H2Dialect
+app:
+  jwt:
+    # Matches user-service's local-h2 profile only.
+    secret: ${JWT_SECRET:local-dev-only-jwt-secret-change-me-0123456789}
+  cors:
+    allowed-origins: http://localhost:5173,http://127.0.0.1:5173
+  product-service:
+    url: ${PRODUCT_SERVICE_URL:http://localhost:8082}
+  internal:
+    service-key: ${INTERNAL_SERVICE_KEY:local-dev-only-change-me}
