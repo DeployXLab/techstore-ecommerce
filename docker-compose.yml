@@ -1,0 +1,217 @@
+# Local full-stack development for TechStore (four microservices).
+#
+# This runs the frontend and the four microservices on one Docker
+# network with one local MySQL container holding four separate
+# databases, one per service:
+#   user-service    8081  techstore_users
+#   product-service 8082  techstore_products
+#   cart-service    8083  techstore_carts
+#   order-service   8084  techstore_orders
+# Frontend Nginx routes each API path to its owning service. The old
+# monolith backend is NOT part of this local stack anymore. The
+# backend/ folder still exists in the repo; removing it is a separate
+# group decision.
+#
+# This file is for your own computer only. On AWS, the services run
+# on EC2 and connect to Amazon RDS MySQL; do not deploy this local
+# MySQL container as the production database.
+#
+# Before running, create a local .env file in this same folder
+# (repo root). It is gitignored. It must contain at least:
+#   DB_PASSWORD=<your local MySQL password>
+#   JWT_SECRET=<a long random secret, at least 32 characters>
+# All four services share the same JWT_SECRET so tokens issued by
+# user-service are accepted by the others. INTERNAL_SERVICE_KEY is
+# optional locally (a clearly-labelled local-dev default is used);
+# set a real value in .env for anything beyond your own computer.
+#
+# Existing MySQL volumes are handled automatically: the one-shot
+# db-init service runs on every startup and creates
+# techstore_products, techstore_carts and techstore_orders with
+# grants for techstore_user if they are missing. It is idempotent
+# and does not delete existing local data, so no `down -v` is
+# needed when upgrading from the earlier hybrid stack.
+#
+# If any standalone service Compose stack is running, stop it first
+# to avoid container-name and port conflicts.
+#
+# Run from the repo root:
+#   docker compose up --build
+#
+# Then open:
+#   http://localhost:3000
+#
+# Direct health checks:
+#   http://localhost:8081/api/v1/health   (user-service)
+#   http://localhost:8082/api/v1/health   (product-service)
+#   http://localhost:8083/api/v1/health   (cart-service)
+#   http://localhost:8084/api/v1/health   (order-service)
+# MySQL is available from your computer at localhost:3307
+# (user: techstore_user, password: DB_PASSWORD from .env).
+#
+# Stop with Ctrl+C, then:
+#   docker compose down
+# To delete the local database data as well:
+#   docker compose down -v
+
+name: techstore-local
+
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: techstore-mysql-local
+    environment:
+      MYSQL_DATABASE: techstore_users
+      MYSQL_USER: techstore_user
+      MYSQL_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in the root .env file}
+      # Local development only: reuse DB_PASSWORD as the root password.
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in the root .env file}
+    ports:
+      - "3307:3306"
+    volumes:
+      - techstore-mysql-data:/var/lib/mysql
+      - ./docker/mysql/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-p$$MYSQL_ROOT_PASSWORD"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+
+  # One-shot: creates the product/cart/order databases and grants on
+  # every startup. This also fixes existing MySQL volumes from the
+  # earlier hybrid stack, where the init script never ran because
+  # init scripts only execute on a fresh volume. Idempotent; safe
+  # to run repeatedly and does not touch existing data.
+  db-init:
+    image: mysql:8.4
+    container_name: techstore-db-init
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in the root .env file}
+    volumes:
+      - ./docker/mysql/init/01-create-techstore-db.sql:/init.sql:ro
+    depends_on:
+      mysql:
+        condition: service_healthy
+    entrypoint: ["sh", "-c", "mysql -h mysql -uroot -p\"$$MYSQL_ROOT_PASSWORD\" < /init.sql && echo 'Microservice databases ready.'"]
+
+  user-service:
+    build:
+      context: ./services/user-service
+      dockerfile: Dockerfile
+    image: techstore-user-service:latest
+    container_name: techstore-user-service
+    env_file:
+      - .env
+    environment:
+      SERVER_PORT: "8081"
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_NAME: techstore_users
+      DB_USERNAME: techstore_user
+      CORS_ALLOWED_ORIGINS: "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173"
+    ports:
+      - "8081:8081"
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  product-service:
+    build:
+      context: ./services/product-service
+      dockerfile: Dockerfile
+    image: techstore-product-service:latest
+    container_name: techstore-product-service
+    env_file:
+      - .env
+    environment:
+      SERVER_PORT: "8082"
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_NAME: techstore_products
+      DB_USERNAME: techstore_user
+      CORS_ALLOWED_ORIGINS: "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173"
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-local-dev-only-change-me}
+    ports:
+      - "8082:8082"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
+
+  cart-service:
+    build:
+      context: ./services/cart-service
+      dockerfile: Dockerfile
+    image: techstore-cart-service:latest
+    container_name: techstore-cart-service
+    env_file:
+      - .env
+    environment:
+      SERVER_PORT: "8083"
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_NAME: techstore_carts
+      DB_USERNAME: techstore_user
+      CORS_ALLOWED_ORIGINS: "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173"
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-local-dev-only-change-me}
+      PRODUCT_SERVICE_URL: http://product-service:8082
+    ports:
+      - "8083:8083"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
+      product-service:
+        condition: service_started
+
+  order-service:
+    build:
+      context: ./services/order-service
+      dockerfile: Dockerfile
+    image: techstore-order-service:latest
+    container_name: techstore-order-service
+    env_file:
+      - .env
+    environment:
+      SERVER_PORT: "8084"
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_NAME: techstore_orders
+      DB_USERNAME: techstore_user
+      CORS_ALLOWED_ORIGINS: "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173"
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-local-dev-only-change-me}
+      PRODUCT_SERVICE_URL: http://product-service:8082
+      CART_SERVICE_URL: http://cart-service:8083
+    ports:
+      - "8084:8084"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
+      product-service:
+        condition: service_started
+      cart-service:
+        condition: service_started
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: /api/v1
+    image: techstore-frontend:latest
+    container_name: techstore-frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - user-service
+      - product-service
+      - cart-service
+      - order-service
+
+volumes:
+  techstore-mysql-data:

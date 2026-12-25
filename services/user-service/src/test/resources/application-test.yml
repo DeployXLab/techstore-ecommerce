@@ -1,0 +1,22 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:techstore_users_test;MODE=MySQL;DB_CLOSE_DELAY=-1
+    username: sa
+    password:
+    driver-class-name: org.h2.Driver
+
+  jpa:
+    hibernate:
+      ddl-auto: create-drop
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.H2Dialect
+
+app:
+  jwt:
+    secret: test-only-jwt-secret-for-user-service-0123456789
+    expiration-ms: 86400000
+  cors:
+    allowed-origins: http://localhost:5173
+  seed:
+    enabled: false
