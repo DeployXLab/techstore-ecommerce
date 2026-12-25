@@ -1,0 +1,103 @@
+# Local development for TechStore order-service.
+#
+# This file is for running on your own computer only. On AWS, the
+# order-service container should connect to Amazon RDS MySQL instead:
+# set DB_HOST to the RDS endpoint and do not deploy this local MySQL
+# container as the production database.
+#
+# Put your real values in a local .env file in this same folder
+# (copy .env.example to .env and edit it). The .env file is gitignored
+# and is passed to the containers at startup; secrets are not baked
+# into the image and are not committed to Git. Without a .env, the
+# local-development defaults below are used so the service still
+# starts standalone for a health check.
+#
+# Important .env values for this local setup:
+#   DB_NAME=techstore_orders
+#   DB_USERNAME=techstore_user   (must not be "root")
+#   DB_PASSWORD=<your local password>
+#   JWT_SECRET=<same secret as user-service, at least 32 characters>
+#
+# DB_HOST and DB_PORT in .env are overridden below so the app always
+# talks to the MySQL container in this Compose file.
+#
+# product-service and cart-service are NOT part of this file. By
+# default the app reaches them on your computer via
+# host.docker.internal (ports 8082/8083); set PRODUCT_SERVICE_URL /
+# CART_SERVICE_URL in .env to override (in the full stack these are
+# http://product-service:8082 and http://cart-service:8083).
+# Checkout and the dashboard need those services; health and order
+# reads do not.
+#
+# Run from this folder:
+#   docker compose up --build
+#
+# Then check:
+#   http://localhost:8084/api/v1/health
+#
+# MySQL is also available from your computer at localhost:3310
+# (for MySQL Workbench etc.), using DB_USERNAME / DB_PASSWORD.
+#
+# Stop with Ctrl+C, then:
+#   docker compose down
+#
+# To delete the local database data as well:
+#   docker compose down -v
+
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: techstore-order-mysql
+    environment:
+      MYSQL_DATABASE: ${DB_NAME:-techstore_orders}
+      MYSQL_USER: ${DB_USERNAME:-techstore_user}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-local-dev-password}
+      # Local development only: reuse DB_PASSWORD as the MySQL root
+      # password so no extra secret is needed in .env.
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:-local-dev-password}
+    ports:
+      - "3310:3306"
+    volumes:
+      - order-service-mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-p$$MYSQL_ROOT_PASSWORD"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+
+  order-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: techstore-order-service:latest
+    container_name: techstore-order-service
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Keep the container port fixed so the mapping below always matches,
+      # even if SERVER_PORT in .env is changed.
+      SERVER_PORT: "8084"
+      # Talk to the MySQL container above, whatever DB_HOST says in .env.
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_NAME: ${DB_NAME:-techstore_orders}
+      DB_USERNAME: ${DB_USERNAME:-techstore_user}
+      DB_PASSWORD: ${DB_PASSWORD:-local-dev-password}
+      # Local-development default only; set the real shared secret in .env.
+      JWT_SECRET: ${JWT_SECRET:-local-dev-only-jwt-secret-change-me-32chars}
+      PRODUCT_SERVICE_URL: ${PRODUCT_SERVICE_URL:-http://host.docker.internal:8082}
+      CART_SERVICE_URL: ${CART_SERVICE_URL:-http://host.docker.internal:8083}
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-local-dev-only-change-me}
+    extra_hosts:
+      # Lets host.docker.internal work on Linux too.
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8084:8084"
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+volumes:
+  order-service-mysql-data:

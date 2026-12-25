@@ -1,0 +1,82 @@
+# Local development for TechStore product-service.
+#
+# This file is for running on your own computer only. On AWS, the
+# product-service container should connect to Amazon RDS MySQL instead:
+# set DB_HOST to the RDS endpoint and do not deploy this local MySQL
+# container as the production database.
+#
+# Put your real values in a local .env file in this same folder
+# (copy .env.example to .env and edit it). The .env file is gitignored
+# and is passed to the containers at startup; secrets are not baked
+# into the image and are not committed to Git.
+#
+# Important .env values for this local setup:
+#   DB_NAME=techstore_products
+#   INTERNAL_SERVICE_KEY=<same value as cart/order services>
+#   DB_USERNAME=techstore_user   (must not be "root")
+#   DB_PASSWORD=<your local MySQL password>
+#   JWT_SECRET=<a long random secret, at least 32 characters>
+#
+# DB_HOST and DB_PORT in .env are overridden below so the app always
+# talks to the MySQL container in this Compose file.
+#
+# Run from this folder:
+#   docker compose up --build
+#
+# Then check:
+#   http://localhost:8082/api/v1/health
+#
+# MySQL is also available from your computer at localhost:3308
+# (for MySQL Workbench etc.), using DB_USERNAME / DB_PASSWORD.
+#
+# Stop with Ctrl+C, then:
+#   docker compose down
+#
+# To delete the local database data as well:
+#   docker compose down -v
+
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: techstore-product-mysql
+    environment:
+      MYSQL_DATABASE: ${DB_NAME:-techstore_products}
+      MYSQL_USER: ${DB_USERNAME:-techstore_user}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      # Local development only: reuse DB_PASSWORD as the MySQL root
+      # password so no extra secret is needed in .env.
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+    ports:
+      - "3308:3306"
+    volumes:
+      - product-service-mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-p$$MYSQL_ROOT_PASSWORD"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+
+  product-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: techstore-product-service:latest
+    container_name: techstore-product-service
+    env_file:
+      - .env
+    environment:
+      # Keep the container port fixed so the mapping below always matches,
+      # even if SERVER_PORT in .env is changed.
+      SERVER_PORT: "8082"
+      # Talk to the MySQL container above, whatever DB_HOST says in .env.
+      DB_HOST: mysql
+      DB_PORT: "3306"
+    ports:
+      - "8082:8082"
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+volumes:
+  product-service-mysql-data:
