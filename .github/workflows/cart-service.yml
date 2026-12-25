@@ -171,6 +171,7 @@ jobs:
           aws ecr get-login-password --region "$region" |
             docker login --username AWS --password-stdin "${image%%/*}"
           docker pull "$image"
+          docker network inspect techstore-net >/dev/null
 
           healthy() {
             for attempt in {1..24}; do
@@ -191,6 +192,7 @@ jobs:
           fi
 
           if docker run -d --name "$name" --restart unless-stopped \
+            --network techstore-net \
             --env-file "$env_file" -e SERVER_PORT=8083 -p 8083:8083 "$image" && healthy; then
             if "$had_previous"; then docker rm "$previous"; fi
             exit 0
