@@ -1,0 +1,51 @@
+server:
+  port: ${SERVER_PORT:8082}
+
+spring:
+  application:
+    name: techstore-product-service
+
+  datasource:
+    # This service owns its own database (techstore_products by default).
+    # Other services must not read these tables directly; they use
+    # the /internal/v1/products API instead.
+    url: jdbc:mysql://${DB_HOST:localhost}:${DB_PORT:3306}/${DB_NAME:techstore_products}?createDatabaseIfNotExist=true&useSSL=${DB_USE_SSL:false}&allowPublicKeyRetrieval=true&serverTimezone=Asia/Colombo
+    # DB_USERNAME is the documented name; DB_USER is accepted as a
+    # fallback because the monolith used it.
+    username: ${DB_USERNAME:${DB_USER:}}
+    password: ${DB_PASSWORD:}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+
+  jpa:
+    hibernate:
+      ddl-auto: ${JPA_DDL_AUTO:update}
+    open-in-view: false
+    properties:
+      hibernate:
+        format_sql: true
+        dialect: org.hibernate.dialect.MySQLDialect
+
+app:
+  jwt:
+    # Required, no default: the service refuses to start without it.
+    # Must be the same secret user-service signs tokens with, and at
+    # least 32 characters (256 bits) for HS256. This service only
+    # verifies tokens; it never issues them.
+    secret: ${JWT_SECRET}
+  cors:
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://127.0.0.1:5173}
+  seed:
+    enabled: ${APP_SEED_ENABLED:true}
+  internal:
+    # Shared secret for the /internal/** service-to-service API
+    # (X-Internal-Service-Key header). The default is for local
+    # development only: set a real INTERNAL_SERVICE_KEY, the same
+    # in product/cart/order services, in every real deployment.
+    service-key: ${INTERNAL_SERVICE_KEY:local-dev-only-change-me}
+
+logging:
+  level:
+    com.techstore.productservice: INFO
