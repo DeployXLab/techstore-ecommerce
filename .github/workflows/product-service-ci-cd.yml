@@ -101,7 +101,31 @@ jobs:
           IMAGE="$REGISTRY/$ECR_REPOSITORY"
           docker push "$IMAGE:$GITHUB_SHA"
           docker push "$IMAGE:latest"
+          
 
+  codeql-analysis:
+    name: Product Service CodeQL Analysis
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: java
+          build-mode: none
+          queries: security-extended
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:java-product-service"
   deploy:
     name: Deploy Product Service to EC2
     needs: security-build-push
