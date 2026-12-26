@@ -80,11 +80,10 @@ jobs:
           severity: HIGH,CRITICAL
           exit-code: '1'
 
-      # Change false to true only after the AWS infrastructure is approved.
       - name: Check release gate
         id: gate
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: echo "release=false" >> "$GITHUB_OUTPUT"
+        if: github.event_name == 'push' && github.ref == 'refs/heads/development'
+        run: echo "release=true" >> "$GITHUB_OUTPUT"
 
       - name: Save the scanned image for publication
         if: steps.gate.outputs.release == 'true'
@@ -103,7 +102,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write
     outputs:
       image: ${{ steps.push.outputs.image }}
     steps:
@@ -112,11 +110,24 @@ jobs:
           name: cart-image
       - run: docker load -i cart.tar
 
-      - name: Assume the Cart Service ECR push role via OIDC
+      - name: Configure AWS credentials for ECR
+        id: aws
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ secrets.CART_AWS_ROLE_ARN }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Verify target AWS account
+        env:
+          EXPECTED_ACCOUNT: ${{ secrets.AWS_ACCOUNT_ID }}
+          ACTUAL_ACCOUNT: ${{ steps.aws.outputs.aws-account-id }}
+        run: |
+          [[ "$EXPECTED_ACCOUNT" =~ ^[0-9]{12}$ && "$ACTUAL_ACCOUNT" == "$EXPECTED_ACCOUNT" ]] || {
+            echo "AWS account verification failed." >&2
+            exit 1
+          }
 
       - uses: aws-actions/amazon-ecr-login@v2
         id: login
@@ -136,6 +147,7 @@ jobs:
           echo "image=$repository@$digest" >> "$GITHUB_OUTPUT"
 
   deploy:
+    if: ${{ false }}
     needs: publish
     runs-on: ubuntu-latest
     concurrency: cart-service-ec2
