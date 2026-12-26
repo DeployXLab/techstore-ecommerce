@@ -77,12 +77,13 @@ jobs:
             docker stop ${{ env.CONTAINER_NAME }} || true
             docker rm ${{ env.CONTAINER_NAME }} || true
             docker run -d --name ${{ env.CONTAINER_NAME }} \
-              --network techstore-net \
-              -p ${{ env.APP_PORT }}:8080 \
-              -e SPRING_DATASOURCE_URL="${{ secrets.ORDER_DB_URL }}" \
-              -e SPRING_DATASOURCE_USERNAME="${{ secrets.ORDER_DB_USER }}" \
-              -e SPRING_DATASOURCE_PASSWORD="${{ secrets.ORDER_DB_PASSWORD }}" \
-              -e JWT_SECRET="${{ secrets.TECHSTORE_JWT_SECRET }}" \
-              -e CART_SERVICE_URL="http://cart-service:8083" \
-              -e PRODUCT_SERVICE_URL="http://product-service:8082" \
-              ${{ steps.build-image.outputs.image }}
+            --network techstore-net \
+            -p ${{ env.APP_PORT }}:8080 \
+            -e SPRING_DATASOURCE_URL="${{ secrets.ORDER_DB_URL }}" \
+            -e SPRING_DATASOURCE_USERNAME="${{ secrets.ORDER_DB_USER }}" \
+            -e SPRING_DATASOURCE_PASSWORD="${{ secrets.ORDER_DB_PASSWORD }}" \
+            -e JWT_SECRET="${{ secrets.TECHSTORE_JWT_SECRET }}" \
+            -e CART_SERVICE_URL="http://cart-service:8083" \
+            -e PRODUCT_SERVICE_URL="http://product-service:8082" \
+            -e INTERNAL_SERVICE_KEY="${{ secrets.INTERNAL_SERVICE_KEY }}" \
+            ${{ steps.build-image.outputs.image }}
