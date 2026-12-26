@@ -1,0 +1,221 @@
+name: Product Service CI/CD
+
+on:
+  push:
+    branches:
+      - development
+    paths:
+      - 'services/product-service/**'
+      - '.github/workflows/product-service-ci-cd.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ${{ secrets.PRODUCT_AWS_REGION }}
+  AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+  ECR_REPOSITORY: techstore-product-service
+
+jobs:
+  build-test:
+    name: Build and Test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/product-service
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Run Maven tests and JaCoCo
+        run: mvn -B clean verify
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: product-service-test-reports
+          path: |
+            services/product-service/target/surefire-reports/
+            services/product-service/target/site/jacoco/
+
+  security-build-push:
+    name: Security Scan and Push to ECR
+    needs: build-test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.PRODUCT_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.PRODUCT_AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.PRODUCT_AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build AMD64 Docker image
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            -f services/product-service/Dockerfile \
+            -t techstore-product-service:${GITHUB_SHA} \
+            services/product-service
+
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: techstore-product-service:${{ github.sha }}
+          scan-type: image
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Tag image for ECR
+        run: |
+          REGISTRY="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+          IMAGE="$REGISTRY/$ECR_REPOSITORY"
+          docker tag techstore-product-service:$GITHUB_SHA $IMAGE:$GITHUB_SHA
+          docker tag techstore-product-service:$GITHUB_SHA $IMAGE:latest
+
+      - name: Push image to ECR
+        run: |
+          REGISTRY="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+          IMAGE="$REGISTRY/$ECR_REPOSITORY"
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:latest"
+
+  deploy:
+    name: Deploy Product Service to EC2
+    needs: security-build-push
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.PRODUCT_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.PRODUCT_AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.PRODUCT_AWS_REGION }}
+
+      - name: Configure SSH
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.EC2_SSH_KEY }}
+
+      - name: Configure known hosts
+        env:
+          KNOWN_HOSTS: ${{ secrets.CART_EC2_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$KNOWN_HOSTS" >> ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Deploy to EC2 with rollback
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          set -euo pipefail
+
+          REGISTRY="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+          IMAGE="$REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
+
+          # Authenticate EC2 to ECR.
+          ECR_PASSWORD=$(aws ecr get-login-password --region "$AWS_REGION")
+          printf '%s' "$ECR_PASSWORD" | ssh \
+            -o StrictHostKeyChecking=yes \
+            "$EC2_USER@$EC2_HOST" \
+            "docker login --username AWS --password-stdin '$REGISTRY'"
+
+          # Pull the new image before touching the running container.
+          ssh "$EC2_USER@$EC2_HOST" "docker pull '$IMAGE'"
+
+          # Deploy and retain the old container for rollback.
+          ssh "$EC2_USER@$EC2_HOST" "bash -s -- '$IMAGE'" <<'REMOTE'
+          set -u
+
+          IMAGE="$1"
+          ENV_FILE="/home/ec2-user/product-service.env"
+
+          if [ ! -f "$ENV_FILE" ]; then
+            echo "Environment file not found. Aborting."
+            exit 1
+          fi
+
+          if ! docker inspect product-service >/dev/null 2>&1; then
+            echo "Existing Product Service container not found. Aborting."
+            exit 1
+          fi
+
+          if docker inspect product-service-previous >/dev/null 2>&1; then
+            docker rm -f product-service-previous
+          fi
+
+          echo "Keeping the current container as rollback backup..."
+          docker stop product-service
+          docker rename product-service product-service-previous
+
+          rollback() {
+            echo "New deployment failed. Restoring previous container..."
+            docker rm -f product-service >/dev/null 2>&1 || true
+            docker rename product-service-previous product-service
+            docker start product-service
+            echo "Previous Product Service container restored."
+          }
+
+          echo "Starting new Product Service..."
+          if ! docker run -d \
+            --name product-service \
+            --restart unless-stopped \
+            --network techstore-net \
+            -p 127.0.0.1:8082:8082 \
+            --memory=384m \
+            --memory-swap=768m \
+            --cpus=0.75 \
+            --env-file "$ENV_FILE" \
+            -e JAVA_TOOL_OPTIONS='-XX:MaxRAMPercentage=65.0' \
+            "$IMAGE"; then
+            rollback
+            exit 1
+          fi
+
+          echo "Waiting for health check..."
+          HEALTHY=0
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8082/api/v1/health; then
+              HEALTHY=1
+              break
+            fi
+            sleep 5
+          done
+
+          if [ "$HEALTHY" -eq 1 ]; then
+            echo "New Product Service is healthy!"
+            docker rm -f product-service-previous
+            echo "Deployment successful. Previous container removed."
+            exit 0
+          fi
+
+          echo "Health check failed."
+          docker logs --tail 100 product-service || true
+          rollback
+          exit 1
+          REMOTE
