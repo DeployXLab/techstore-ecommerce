@@ -1,6 +1,6 @@
 package com.techstore.cartservice.config;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.techstore.cartservice.exception.ApiError;
 import com.techstore.cartservice.security.InternalServiceKeyFilter;
 import com.techstore.cartservice.security.JwtAuthenticationFilter;

@@ -1,17 +1,19 @@
 package com.techstore.cartservice;
 
 import com.techstore.cartservice.client.ProductClient;
-import io.jsonwebtoken.Jwts;
-import io.jsonwebtoken.security.Keys;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.MACSigner;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
-import javax.crypto.SecretKey;
 import java.nio.charset.StandardCharsets;
 import java.util.Date;
 import java.util.List;
@@ -32,17 +34,18 @@ class CartServiceApplicationTests {
 
     @MockitoBean private ProductClient productClient;
 
-    private String jwt(long userId) {
-        SecretKey key = Keys.hmacShaKeyFor(
-                "test-only-jwt-secret-change-me-0123456789abcdef".getBytes(StandardCharsets.UTF_8));
-        return Jwts.builder()
+    private String jwt(long userId) throws Exception {
+        String secret = "test-only-jwt-secret-change-me-0123456789abcdef";
+        var claims = new JWTClaimsSet.Builder()
                 .subject("kasun@techstore.lk")
                 .claim("userId", userId)
                 .claim("roles", List.of("ROLE_CUSTOMER"))
-                .issuedAt(new Date())
-                .expiration(new Date(System.currentTimeMillis() + 3600_000))
-                .signWith(key)
-                .compact();
+                .issueTime(new Date())
+                .expirationTime(new Date(System.currentTimeMillis() + 3600_000))
+                .build();
+        SignedJWT jwt = new SignedJWT(new JWSHeader(JWSAlgorithm.HS256), claims);
+        jwt.sign(new MACSigner(secret.getBytes(StandardCharsets.UTF_8)));
+        return jwt.serialize();
     }
 
     @Test

@@ -1,0 +1,234 @@
+name: Cart Service CI/CD
+
+on:
+  push:
+    branches: [main, development]
+    paths:
+      - 'services/cart-service/**'
+      - '.github/workflows/cart-service.yml'
+  pull_request:
+    branches: [main, development]
+    paths:
+      - 'services/cart-service/**'
+      - '.github/workflows/cart-service.yml'
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-southeast-2
+  ECR_REPOSITORY: techstore-cart-service
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    defaults:
+      run:
+        working-directory: services/cart-service
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: services/cart-service
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: services/cart-service/pom.xml
+
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: java-kotlin
+          build-mode: manual
+
+      - name: Build and run automated tests
+        run: mvn -B -ntp clean verify
+
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:java-kotlin/service:cart-service
+
+      - name: Run PMD
+        run: >-
+          mvn -B -ntp org.apache.maven.plugins:maven-pmd-plugin:3.26.0:check
+          -Dpmd.printFailingErrors=true
+
+  image:
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.gate.outputs.release }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: services/cart-service
+
+      - name: Build Cart Service image
+        run: docker build -t "$ECR_REPOSITORY:$GITHUB_SHA" services/cart-service
+
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: techstore-cart-service:${{ github.sha }}
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+
+      - name: Check release gate
+        id: gate
+        if: github.event_name == 'push' && github.ref == 'refs/heads/development'
+        run: echo "release=true" >> "$GITHUB_OUTPUT"
+
+      - name: Save the scanned image for publication
+        if: steps.gate.outputs.release == 'true'
+        run: docker save "$ECR_REPOSITORY:$GITHUB_SHA" -o "$RUNNER_TEMP/cart.tar"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.gate.outputs.release == 'true'
+        with:
+          name: cart-image
+          path: ${{ runner.temp }}/cart.tar
+          retention-days: 1
+
+  publish:
+    needs: image
+    if: needs.image.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cart-image
+      - run: docker load -i cart.tar
+
+      - name: Configure AWS credentials for ECR
+        id: aws
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Verify target AWS account
+        env:
+          EXPECTED_ACCOUNT: ${{ secrets.AWS_ACCOUNT_ID }}
+          ACTUAL_ACCOUNT: ${{ steps.aws.outputs.aws-account-id }}
+        run: |
+          [[ "$EXPECTED_ACCOUNT" =~ ^[0-9]{12}$ && "$ACTUAL_ACCOUNT" == "$EXPECTED_ACCOUNT" ]] || {
+            echo "AWS account verification failed." >&2
+            exit 1
+          }
+
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: login
+
+      - name: Push the scanned image and verify its digest
+        env:
+          REGISTRY: ${{ steps.login.outputs.registry }}
+        run: |
+          set -euo pipefail
+          repository="$REGISTRY/$ECR_REPOSITORY"
+          docker tag "$ECR_REPOSITORY:$GITHUB_SHA" "$repository:$GITHUB_SHA"
+          docker push "$repository:$GITHUB_SHA"
+          digest=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+            --image-ids imageTag="$GITHUB_SHA" --query 'imageDetails[0].imageDigest' --output text)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/development' && needs.publish.result == 'success'
+    needs: publish
+    runs-on: ubuntu-latest
+    concurrency: cart-service-ec2
+    steps:
+      - name: Deploy to EC2 and roll back on failed health checks
+        shell: bash
+        env:
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+          SPRING_DATASOURCE_URL: ${{ secrets.CART_DB_URL }}
+          DB_USERNAME: ${{ secrets.CART_DB_USER }}
+          DB_PASSWORD: ${{ secrets.CART_DB_PASSWORD }}
+          JWT_SECRET: ${{ secrets.TECHSTORE_JWT_SECRET }}
+          HOST: ${{ secrets.EC2_HOST }}
+          USERNAME: ${{ secrets.EC2_USER }}
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.CART_EC2_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/cart-key"
+          hosts="$RUNNER_TEMP/cart-hosts"
+          trap 'rm -f "$key" "$hosts"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$hosts"
+          image="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPOSITORY:$GITHUB_SHA"
+          : "${SPRING_DATASOURCE_URL:?}" "${DB_USERNAME:?}" "${DB_PASSWORD:?}" "${JWT_SECRET:?}"
+
+          # Send Bash-escaped values over SSH stdin, outside the command line.
+          {
+            for var in SPRING_DATASOURCE_URL DB_USERNAME DB_PASSWORD JWT_SECRET; do
+              printf 'export %s=%q\n' "$var" "${!var}"
+            done
+            cat <<'REMOTE'
+          set -euo pipefail
+          image=$1
+          region=$2
+          name=cart-service
+          previous=cart-service-previous
+          env_file=/etc/techstore/cart-service.env
+          if ! grep -qE '^INTERNAL_SERVICE_KEY=[^[:space:]]' "$env_file"; then
+            echo "Missing INTERNAL_SERVICE_KEY in the Cart EC2 environment file." >&2
+            exit 1
+          fi
+          command -v jq curl >/dev/null
+          # The instance role needs ECR pull access.
+          aws ecr get-login-password --region "$region" |
+            docker login --username AWS --password-stdin "${image%%/*}"
+          docker pull "$image"
+          docker network inspect techstore-net >/dev/null
+
+          healthy() {
+            for attempt in {1..24}; do
+              if curl -fsS --max-time 4 http://127.0.0.1:8083/api/v1/health |
+                jq -e '.service == "techstore-cart-service" and .status == "UP" and .database == "UP"' >/dev/null; then
+                return 0
+              fi
+              sleep 5
+            done
+            return 1
+          }
+
+          had_previous=false
+          if docker container inspect "$name" >/dev/null 2>&1; then
+            docker rename "$name" "$previous"
+            docker stop "$previous" || { docker rename "$previous" "$name"; exit 1; }
+            had_previous=true
+          fi
+
+          if docker run -d --name "$name" --restart unless-stopped \
+            --network techstore-net --memory 256m --memory-swap 512m \
+            --env-file "$env_file" -e SPRING_DATASOURCE_URL -e DB_USERNAME -e DB_PASSWORD \
+            -e JWT_SECRET -e SERVER_PORT=8083 -p 127.0.0.1:8083:8083 "$image" && healthy; then
+            if "$had_previous"; then docker rm "$previous"; fi
+            exit 0
+          fi
+
+          echo "Cart deployment failed. Removing the failed container." >&2
+          docker rm -f "$name" || true
+          if "$had_previous"; then
+            docker rename "$previous" "$name"
+            docker start "$name"
+            healthy || { echo "Rollback health check failed" >&2; exit 1; }
+            echo "Previous cart container restored."
+          fi
+          exit 1
+          REMOTE
+          } | ssh -i "$key" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$hosts" "$USERNAME@$HOST" bash -se -- "$image" "$AWS_REGION"
