@@ -1,0 +1,190 @@
+name: TechStore Frontend Pipeline
+
+on:
+  push:
+    branches: [main, development]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/frontend-pipeline.yml"
+  pull_request:
+    branches: [main, development]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/frontend-pipeline.yml"
+  workflow_dispatch:
+
+env:
+  AWS_REGION: ap-southeast-2
+  ECR_REPOSITORY: techstore-frontend
+
+jobs:
+  build-and-codeql:
+    name: Build and CodeQL
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+          source-root: frontend
+
+      - name: Install, lint and build frontend
+        working-directory: frontend
+        env:
+          VITE_API_BASE_URL: /api/v1
+        run: |
+          npm ci
+          npm run lint
+          npm run build
+
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:javascript-typescript"
+          upload: false
+
+  build-scan-push:
+    name: Docker Build, Trivy Scan and Push to ECR
+    needs: build-and-codeql
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Docker image
+        id: image
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          IMAGE="$REGISTRY/$ECR_REPOSITORY:${{ github.sha }}"
+          docker build \
+            --build-arg VITE_API_BASE_URL=/api/v1 \
+            -t "$IMAGE" \
+            -t "$REGISTRY/$ECR_REPOSITORY:latest" \
+            frontend
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Trivy container scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ steps.image.outputs.image }}
+          format: table
+          exit-code: "0"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Push image to Amazon ECR
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          docker push "$REGISTRY/$ECR_REPOSITORY:${{ github.sha }}"
+          docker push "$REGISTRY/$ECR_REPOSITORY:latest"
+
+  deploy-to-ec2:
+    name: Deploy Frontend to EC2
+    needs: build-scan-push
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy through SSH
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          IMAGE: ${{ needs.build-scan-push.outputs.image }}
+          AWS_REGION: ${{ env.AWS_REGION }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          envs: IMAGE,AWS_REGION,AWS_ACCOUNT_ID
+          script: |
+            set -eu
+
+            aws ecr get-login-password --region "$AWS_REGION" \
+              | docker login --username AWS --password-stdin \
+                "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+
+            docker network inspect techstore-net >/dev/null 2>&1 \
+              || docker network create techstore-net
+
+            # Frontend Nginx resolves all four service names at startup.
+            for service in user-service product-service cart-service order-service; do
+              if [ "$(docker inspect -f '{{.State.Running}}' "$service" 2>/dev/null || true)" != "true" ]; then
+                echo "$service is not running on EC2. Deploy all four microservices before the frontend."
+                exit 1
+              fi
+            done
+
+            docker pull "$IMAGE"
+
+            docker rm -f techstore-frontend-old >/dev/null 2>&1 || true
+            if docker inspect techstore-frontend >/dev/null 2>&1; then
+              docker stop techstore-frontend
+              docker rename techstore-frontend techstore-frontend-old
+            fi
+
+            if ! docker run -d \
+              --name techstore-frontend \
+              --restart unless-stopped \
+              --network techstore-net \
+              -p 80:80 \
+              "$IMAGE"; then
+              docker rm -f techstore-frontend >/dev/null 2>&1 || true
+              if docker inspect techstore-frontend-old >/dev/null 2>&1; then
+                docker rename techstore-frontend-old techstore-frontend
+                docker start techstore-frontend
+              fi
+              exit 1
+            fi
+
+            healthy=false
+            for i in $(seq 1 20); do
+              if curl -sf http://127.0.0.1/ >/dev/null; then
+                healthy=true
+                break
+              fi
+              sleep 2
+            done
+
+            if [ "$healthy" != "true" ]; then
+              echo "Frontend health check failed. Recent logs:"
+              docker logs --tail 100 techstore-frontend || true
+              docker rm -f techstore-frontend
+              if docker inspect techstore-frontend-old >/dev/null 2>&1; then
+                docker rename techstore-frontend-old techstore-frontend
+                docker start techstore-frontend
+              fi
+              exit 1
+            fi
+
+            docker rm -f techstore-frontend-old >/dev/null 2>&1 || true
+            docker image prune -af
