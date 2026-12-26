@@ -136,13 +136,8 @@ jobs:
             docker network inspect techstore-net >/dev/null 2>&1 \
               || docker network create techstore-net
 
-            # Frontend Nginx resolves all four service names at startup.
-            for service in user-service product-service cart-service order-service; do
-              if [ "$(docker inspect -f '{{.State.Running}}' "$service" 2>/dev/null || true)" != "true" ]; then
-                echo "$service is not running on EC2. Deploy all four microservices before the frontend."
-                exit 1
-              fi
-            done
+            # Frontend can start before all microservices are deployed.
+            # Missing services return 502 only for their own API routes.
 
             docker pull "$IMAGE"
 
