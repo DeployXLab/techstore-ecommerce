@@ -6,6 +6,7 @@ on:
     paths:
       - "services/order-service/**"
       - ".github/workflows/order-service-pipeline.yml"
+  workflow_dispatch:
 
 env:
   AWS_REGION: ap-southeast-2
@@ -82,4 +83,3 @@ jobs:
               -e SPRING_DATASOURCE_USERNAME="${{ secrets.ORDER_DB_USER }}" \
               -e SPRING_DATASOURCE_PASSWORD="${{ secrets.ORDER_DB_PASSWORD }}" \
               ${{ steps.build-image.outputs.image }}
-
