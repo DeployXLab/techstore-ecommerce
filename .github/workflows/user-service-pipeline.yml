@@ -1,3 +1,4 @@
+
 name: TechStore User Service Pipeline
 
 on:
@@ -25,6 +26,7 @@ jobs:
       actions: read
       contents: read
       security-events: write
+
     steps:
       - name: Checkout source code
         uses: actions/checkout@v4
@@ -64,6 +66,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.image.outputs.image }}
+
     steps:
       - name: Checkout source code
         uses: actions/checkout@v4
@@ -113,6 +116,7 @@ jobs:
     needs: build-scan-push
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+
     steps:
       - name: Deploy through SSH
         uses: appleboy/ssh-action@v1.0.3
@@ -127,11 +131,13 @@ jobs:
           JWT_SECRET: ${{ secrets.TECHSTORE_JWT_SECRET }}
           CORS_ALLOWED_ORIGINS: ${{ secrets.CORS_ALLOWED_ORIGINS }}
           APP_SEED_ENABLED: ${{ vars.APP_SEED_ENABLED }}
+
         with:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USER }}
           key: ${{ secrets.EC2_SSH_KEY }}
           envs: IMAGE,AWS_REGION,AWS_ACCOUNT_ID,EC2_HOST,DB_HOST,DB_USERNAME,DB_PASSWORD,JWT_SECRET,CORS_ALLOWED_ORIGINS,APP_SEED_ENABLED
+
           script: |
             set -eu
 
@@ -143,12 +149,14 @@ jobs:
             if [ -z "$CORS_ALLOWED_ORIGINS" ]; then
               CORS_ALLOWED_ORIGINS="http://$EC2_HOST,http://localhost:3000,http://127.0.0.1:3000"
             fi
+
             if [ -z "$APP_SEED_ENABLED" ]; then
               APP_SEED_ENABLED="true"
             fi
 
             sudo mkdir -p /opt/techstore
             umask 077
+
             {
               printf 'SERVER_PORT=8081\n'
               printf 'DB_HOST=%s\n' "$DB_HOST"
@@ -161,6 +169,8 @@ jobs:
               printf 'CORS_ALLOWED_ORIGINS=%s\n' "$CORS_ALLOWED_ORIGINS"
               printf 'APP_SEED_ENABLED=%s\n' "$APP_SEED_ENABLED"
             } | sudo tee /opt/techstore/user-service.env >/dev/null
+
+            sudo chown "$(id -un):$(id -gn)" /opt/techstore/user-service.env
             sudo chmod 600 /opt/techstore/user-service.env
 
             aws ecr get-login-password --region "$AWS_REGION" \
@@ -173,6 +183,7 @@ jobs:
             docker pull "$IMAGE"
 
             docker rm -f user-service-old >/dev/null 2>&1 || true
+
             if docker inspect user-service >/dev/null 2>&1; then
               docker stop user-service
               docker rename user-service user-service-old
@@ -186,15 +197,19 @@ jobs:
               --env-file /opt/techstore/user-service.env \
               -p 127.0.0.1:8081:8081 \
               "$IMAGE"; then
+
               docker rm -f user-service >/dev/null 2>&1 || true
+
               if docker inspect user-service-old >/dev/null 2>&1; then
                 docker rename user-service-old user-service
                 docker start user-service
               fi
+
               exit 1
             fi
 
             healthy=false
+
             for i in $(seq 1 30); do
               if curl -sf http://127.0.0.1:8081/api/v1/health | grep -q '"status":"UP"'; then
                 healthy=true
@@ -206,17 +221,20 @@ jobs:
             if [ "$healthy" != "true" ]; then
               echo "User-service health check failed. Recent logs:"
               docker logs --tail 100 user-service || true
+
               docker rm -f user-service
+
               if docker inspect user-service-old >/dev/null 2>&1; then
                 docker rename user-service-old user-service
                 docker start user-service
               fi
+
               exit 1
             fi
 
             docker rm -f user-service-old >/dev/null 2>&1 || true
 
-            # Nginx resolves service names when it starts, so refresh it after
-            # replacing the user-service container if the frontend exists.
+            # Refresh frontend if it exists.
             docker restart techstore-frontend >/dev/null 2>&1 || true
+
             docker image prune -af
