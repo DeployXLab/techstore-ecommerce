@@ -102,8 +102,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    outputs:
-      image: ${{ steps.push.outputs.image }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -132,8 +130,7 @@ jobs:
       - uses: aws-actions/amazon-ecr-login@v2
         id: login
 
-      - name: Push the scanned image and record its immutable digest
-        id: push
+      - name: Push the scanned image and verify its digest
         env:
           REGISTRY: ${{ steps.login.outputs.registry }}
         run: |
@@ -144,10 +141,9 @@ jobs:
           digest=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
             --image-ids imageTag="$GITHUB_SHA" --query 'imageDetails[0].imageDigest' --output text)
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          echo "image=$repository@$digest" >> "$GITHUB_OUTPUT"
 
   deploy:
-    if: ${{ false }}
+    if: github.event_name == 'push' && github.ref == 'refs/heads/development' && needs.publish.result == 'success'
     needs: publish
     runs-on: ubuntu-latest
     concurrency: cart-service-ec2
@@ -155,7 +151,11 @@ jobs:
       - name: Deploy to EC2 and roll back on failed health checks
         shell: bash
         env:
-          IMAGE: ${{ needs.publish.outputs.image }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+          SPRING_DATASOURCE_URL: ${{ secrets.CART_DB_URL }}
+          DB_USERNAME: ${{ secrets.CART_DB_USER }}
+          DB_PASSWORD: ${{ secrets.CART_DB_PASSWORD }}
+          JWT_SECRET: ${{ secrets.TECHSTORE_JWT_SECRET }}
           HOST: ${{ secrets.EC2_HOST }}
           USERNAME: ${{ secrets.EC2_USER }}
           SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
@@ -168,18 +168,27 @@ jobs:
           trap 'rm -f "$key" "$hosts"' EXIT
           printf '%s\n' "$SSH_KEY" > "$key"
           printf '%s\n' "$KNOWN_HOSTS" > "$hosts"
-          ssh -i "$key" -o BatchMode=yes -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$hosts" "$USERNAME@$HOST" \
-            bash -se -- "$IMAGE" "$AWS_REGION" <<'REMOTE'
+          image="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPOSITORY:$GITHUB_SHA"
+          : "${SPRING_DATASOURCE_URL:?}" "${DB_USERNAME:?}" "${DB_PASSWORD:?}" "${JWT_SECRET:?}"
+
+          # Send Bash-escaped values over SSH stdin, outside the command line.
+          {
+            for var in SPRING_DATASOURCE_URL DB_USERNAME DB_PASSWORD JWT_SECRET; do
+              printf 'export %s=%q\n' "$var" "${!var}"
+            done
+            cat <<'REMOTE'
           set -euo pipefail
           image=$1
           region=$2
           name=cart-service
           previous=cart-service-previous
           env_file=/etc/techstore/cart-service.env
-          test -r "$env_file"
+          if ! grep -qE '^INTERNAL_SERVICE_KEY=[^[:space:]]' "$env_file"; then
+            echo "Missing INTERNAL_SERVICE_KEY in the Cart EC2 environment file." >&2
+            exit 1
+          fi
           command -v jq curl >/dev/null
-          # The instance role needs ECR pull access. Keep runtime secrets on EC2.
+          # The instance role needs ECR pull access.
           aws ecr get-login-password --region "$region" |
             docker login --username AWS --password-stdin "${image%%/*}"
           docker pull "$image"
@@ -187,7 +196,7 @@ jobs:
 
           healthy() {
             for attempt in {1..24}; do
-              if curl -fsS --max-time 4 http://localhost:8083/api/v1/health |
+              if curl -fsS --max-time 4 http://127.0.0.1:8083/api/v1/health |
                 jq -e '.service == "techstore-cart-service" and .status == "UP" and .database == "UP"' >/dev/null; then
                 return 0
               fi
@@ -204,8 +213,9 @@ jobs:
           fi
 
           if docker run -d --name "$name" --restart unless-stopped \
-            --network techstore-net \
-            --env-file "$env_file" -e SERVER_PORT=8083 -p 8083:8083 "$image" && healthy; then
+            --network techstore-net --memory 256m --memory-swap 512m \
+            --env-file "$env_file" -e SPRING_DATASOURCE_URL -e DB_USERNAME -e DB_PASSWORD \
+            -e JWT_SECRET -e SERVER_PORT=8083 -p 127.0.0.1:8083:8083 "$image" && healthy; then
             if "$had_previous"; then docker rm "$previous"; fi
             exit 0
           fi
@@ -220,3 +230,5 @@ jobs:
           fi
           exit 1
           REMOTE
+          } | ssh -i "$key" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$hosts" "$USERNAME@$HOST" bash -se -- "$image" "$AWS_REGION"
