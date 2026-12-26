@@ -1,3 +1,4 @@
+
 name: Product Service CI/CD
 
 on:
@@ -11,6 +12,7 @@ on:
 
 permissions:
   contents: read
+  security-events: write
 
 env:
   AWS_REGION: ${{ secrets.PRODUCT_AWS_REGION }}
@@ -75,7 +77,6 @@ jobs:
             -t techstore-product-service:${GITHUB_SHA} \
             services/product-service
 
-
       - name: Scan image with Trivy
         uses: aquasecurity/trivy-action@master
         with:
@@ -86,7 +87,6 @@ jobs:
           ignore-unfixed: true
           vuln-type: os,library
           severity: CRITICAL,HIGH
-
 
       - name: Tag image for ECR
         run: |
@@ -101,15 +101,10 @@ jobs:
           IMAGE="$REGISTRY/$ECR_REPOSITORY"
           docker push "$IMAGE:$GITHUB_SHA"
           docker push "$IMAGE:latest"
-          
 
   codeql-analysis:
     name: Product Service CodeQL Analysis
     runs-on: ubuntu-latest
-
-    permissions:
-      contents: read
-      security-events: write
 
     steps:
       - name: Checkout repository
@@ -126,9 +121,12 @@ jobs:
         uses: github/codeql-action/analyze@v4
         with:
           category: "/language:java-product-service"
+
   deploy:
     name: Deploy Product Service to EC2
-    needs: security-build-push
+    needs:
+      - security-build-push
+      - codeql-analysis
     runs-on: ubuntu-latest
 
     steps:
