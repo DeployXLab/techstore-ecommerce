@@ -12,7 +12,7 @@ env:
   AWS_REGION: ap-southeast-2
   ECR_REPOSITORY: techstore-order-service
   CONTAINER_NAME: order-service
-  APP_PORT: 8083
+  APP_PORT: 8084
 
 jobs:
   build-scan-and-deploy:
@@ -73,7 +73,7 @@ jobs:
           key: ${{ secrets.EC2_SSH_KEY }}
           script: |
             aws ecr get-login-password --region ${{ env.AWS_REGION }} | docker login --username AWS --password-stdin ${{ steps.login-ecr.outputs.registry }}
-            docker pull ${{ steps.login-ecr.outputs.image }}
+            docker pull ${{ steps.build-image.outputs.image }}
             docker stop ${{ env.CONTAINER_NAME }} || true
             docker rm ${{ env.CONTAINER_NAME }} || true
             docker run -d --name ${{ env.CONTAINER_NAME }} \
@@ -82,4 +82,7 @@ jobs:
               -e SPRING_DATASOURCE_URL="${{ secrets.ORDER_DB_URL }}" \
               -e SPRING_DATASOURCE_USERNAME="${{ secrets.ORDER_DB_USER }}" \
               -e SPRING_DATASOURCE_PASSWORD="${{ secrets.ORDER_DB_PASSWORD }}" \
+              -e JWT_SECRET="${{ secrets.TECHSTORE_JWT_SECRET }}" \
+              -e CART_SERVICE_URL="http://cart-service:8083" \
+              -e PRODUCT_SERVICE_URL="http://product-service:8082" \
               ${{ steps.build-image.outputs.image }}
